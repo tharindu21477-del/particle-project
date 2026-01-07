@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Hand-Controlled 3D Particle Morphing</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: sans-serif; }
+        #info {
+            position: absolute;
+            top: 10px;
+            width: 100%;
+            text-align: center;
+            color: white;
+            pointer-events: none;
+            z-index: 10;
+            text-shadow: 0 0 5px #000;
+        }
+        #video-container {
+            position: absolute;
+            bottom: 10px;
+            left: 10px;
+            width: 160px;
+            height: 120px;
+            z-index: 10;
+            border: 2px solid #333;
+            transform: scaleX(-1); /* Mirror the preview */
+        }
+        video { width: 100%; height: 100%; object-fit: cover; }
+        .instruction { font-size: 0.9em; color: #aaa; margin-top: 5px; }
+    </style>
+</head>
+<body>
+
+    <div id="info">
+        <h1>Interactive Particle Morphing</h1>
+        <div class="instruction">
+            👋 <b>Move Hand:</b> Rotate/Move System | ✊ <b>Closed Fist:</b> Collapse/Shrink<br>
+            🖐 <b>Open Hand:</b> Expand/Float | ✌️ <b>Two Fingers Up:</b> Next Shape
+        </div>
+        <div id="current-shape" style="margin-top:10px; font-weight:bold; color:#00ffcc;">Shape: Sphere</div>
+    </div>
+
+    <div id="video-container">
+        <video id="input-video"></video>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'https://cdn.skypack.dev/three@0.136.0';
+        import { Hands } from 'https://cdn.skypack.dev/@mediapipe/hands';
+        import { Camera } from 'https://cdn.skypack.dev/@mediapipe/camera_utils';
+
+        // --- CONFIGURATION ---
+        const PARTICLE_COUNT = 15000;
+        const PARTICLE_SIZE = 0.15;
+        const MORPH_SPEED = 0.08;
+        
+        // --- GLOBALS ---
+        let scene, camera, renderer;
+        let particles, geometry, material;
+        let currentPositions = [];
+        let targetPositions = [];
+        let colors = [];
+        
+        // Interaction State
+        let handPresent = false;
+        let handCenter = new THREE.Vector3(0, 0, 0);
+        let handState = 'open'; // 'open', 'closed', 'pointing'
+        let currentShapeIndex = 0;
+        let lastGestureTime = 0;
+
+        // --- SHAPE GENERATORS ---
+        // Helper to push coordinates
+        function setTarget(i, x, y, z) {
+            targetPositions[i * 3] = x;
+            targetPositions[i * 3 + 1] = y;
+            targetPositions[i * 3 + 2] = z;
+        }
+
+        const shapes = [
+            { name: "Sphere", gen: getSphere },
+            { name: "Heart", gen: getHeart },
+            { name: "Saturn", gen: getSaturn },
+            { name: "Flower", gen: getFlower },
+            { name: "DNA Helix", gen: getHelix },
+            { name: "Cricket Bat & Ball", gen: getCricket }
+        ];
+
+        init();
+        initMediaPipe();
+        animate();
+
+        function init() {
+            // 1. Setup Scene
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x050505);
+            scene.fog = new THREE.FogExp2(0x050505, 0.05);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.z = 15;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            document.body.appendChild(renderer.domElement);
+
+            // 2. Setup Particles
+            geometry = new THREE.BufferGeometry();
+            
+            // Arrays for buffers
+            const positions = new Float32Array(PARTICLE_COUNT * 3);
+            targetPositions = new Float32Array(PARTICLE_COUNT * 3); // Where they want to go
+            const colorsAttr = new Float32Array(PARTICLE_COUNT * 3);
+
+            // Initialize random positions
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                positions[i * 3] = (Math.random() - 0.5) * 50;
+                positions[i * 3 + 1] = (Math.random() - 0.5) * 50;
+                positions[i * 3 + 2] = (Math.random() - 0.5) * 50;
+
+                colorsAttr[i * 3] = 1;
+                colorsAttr[i * 3 + 1] = 1;
+                colorsAttr[i * 3 + 2] = 1;
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colorsAttr, 3));
+
+            // Create Material (Texture usually looks better, but we use simple points for perf)
+            const sprite = new THREE.TextureLoader().load('https://threejs.org/examples/textures/sprites/disc.png');
+            material = new THREE.PointsMaterial({
+                size: PARTICLE_SIZE,
+                map: sprite,
+                vertexColors: true,
+                alphaTest: 0.5,
+                transparent: true,
+                opacity: 0.8
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+
+            // Initial Shape
+            transitionToShape(0);
+
+            // Resize Handler
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        // --- MATH FOR SHAPES ---
+
+        function getSphere(i) {
+            const r = 6;
+            const phi = Math.acos(-1 + (2 * i) / PARTICLE_COUNT);
+            const theta = Math.sqrt(PARTICLE_COUNT * Math.PI) * phi;
+            return {
+                x: r * Math.cos(theta) * Math.sin(phi),
+                y: r * Math.sin(theta) * Math.sin(phi),
+                z: r * Math.cos(phi),
+                r: 0.2, g: 0.6, b: 1.0 // Blueish
+            };
+        }
+
+        function getHeart(i) {
+            // Heart formula
+            const t = (i / PARTICLE_COUNT) * Math.PI * 2 * 10; // distribute points
+            // Random distribution inside heart volume
+            let x = (Math.random() - 0.5) * 2; 
+            let y = (Math.random() - 0.5) * 2;
+            let z = (Math.random() - 0.5) * 2;
+            
+            // Reject points outside heart shape to fill volume
+            // Simplified parametric surface for better visualization
+            const phi = Math.random() * Math.PI * 2;
+            const theta = Math.random() * Math.PI;
+            const r = 0.3 * PARTICLE_COUNT / 400; // density scaling
+            
+            // Standard parametric heart curve
+            const t2 = (i / PARTICLE_COUNT) * Math.PI * 2;
+            const hx = 16 * Math.pow(Math.sin(t2), 3);
+            const hy = 13 * Math.cos(t2) - 5 * Math.cos(2*t2) - 2 * Math.cos(3*t2) - Math.cos(4*t2);
+            // Add some depth noise
+            const hz = (Math.random() - 0.5) * 4;
+
+            return {
+                x: hx * 0.4,
+                y: hy * 0.4,
+                z: hz,
+                r: 1.0, g: 0.1, b: 0.3 // Red
+            };
+        }
+
+        function getSaturn(i) {
+            // 70% Planet, 30% Rings
+            const isRing = i > PARTICLE_COUNT * 0.7;
+            let x, y, z, r, g, b;
+
+            if (isRing) {
+                const angle = (i / (PARTICLE_COUNT * 0.3)) * Math.PI * 2 * 5;
+                const radius = 8 + Math.random() * 3;
+                x = Math.cos(angle) * radius;
+                z = Math.sin(angle) * radius;
+                y = (Math.random() - 0.5) * 0.5; // Thin ring
+                
+                // Rotate ring
+                const tilt = 0.4;
+                const ty = y * Math.cos(tilt) - z * Math.sin(tilt);
+                const tz = y * Math.sin(tilt) + z * Math.cos(tilt);
+                y = ty; z = tz;
+                
+                r=0.8; g=0.7; b=0.4;
+            } else {
+                // Sphere logic
+                const rad = 5;
+                const phi = Math.acos(-1 + (2 * i) / (PARTICLE_COUNT*0.7));
+                const theta = Math.sqrt(PARTICLE_COUNT * Math.PI) * phi;
+                x = rad * Math.cos(theta) * Math.sin(phi);
+                y = rad * Math.sin(theta) * Math.sin(phi);
+                z = rad * Math.cos(phi);
+                r=0.9; g=0.8; b=0.6;
+            }
+            return { x, y, z, r, g, b };
+        }
+
+        function getFlower(i) {
+            const u = (i / PARTICLE_COUNT) * Math.PI * 20; // Multiple windings
+            const v = (i / PARTICLE_COUNT) * Math.PI * 2;
+            const radius = 4 + 2 * Math.cos(5 * v); // 5 petals
+            
+            return {
+                x: radius * Math.cos(u) * Math.sin(v) * 2,
+                y: radius * Math.sin(u) * Math.sin(v) * 2,
+                z: (Math.cos(v) * 3) + (Math.random()-0.5),
+                r: 1.0, g: 0.5, b: 0.9 // Pink
+            };
+        }
+
+        function getHelix(i) {
+            const t = (i / PARTICLE_COUNT) * Math.PI * 10;
+            const strand = i % 2 === 0 ? 1 : -1;
+            const radius = 3;
+            return {
+                x: Math.cos(t) * radius + strand,
+                y: (i / PARTICLE_COUNT) * 14 - 7,
+                z: Math.sin(t) * radius + strand,
+                r: strand === 1 ? 0.0 : 0.0,
+                g: strand === 1 ? 1.0 : 0.5,
+                b: strand === 1 ? 0.5 : 1.0 // Green/Blue
+            };
+        }
+
+        function getCricket(i) {
+            // 70% Bat, 30% Ball
+            const isBall = i > PARTICLE_COUNT * 0.8;
+            let x, y, z, r, g, b;
+
+            if (isBall) {
+                // Ball sphere
+                const idx = i - PARTICLE_COUNT * 0.8;
+                const count = PARTICLE_COUNT * 0.2;
+                const rad = 1.5;
+                const phi = Math.acos(-1 + (2 * idx) / count);
+                const theta = Math.sqrt(count * Math.PI) * phi;
+                x = rad * Math.cos(theta) * Math.sin(phi) + 4; // Offset to right
+                y = rad * Math.sin(theta) * Math.sin(phi) - 4;
+                z = rad * Math.cos(phi);
+                r=0.8; g=0.1; b=0.1; // Red ball
+            } else {
+                // Bat (Box shape)
+                // Width 2, Height 8, Depth 0.5
+                x = (Math.random() - 0.5) * 2.5;
+                y = (Math.random() - 0.5) * 10;
+                z = (Math.random() - 0.5) * 0.5;
+                
+                // Handle (top part is thinner)
+                if (y > 3) {
+                    x = x * 0.3; 
+                }
+                r=0.6; g=0.4; b=0.2; // Wood
+            }
+            return { x, y, z, r, g, b };
+        }
+
+        // --- CORE LOGIC ---
+
+        function transitionToShape(index) {
+            currentShapeIndex = index;
+            const generator = shapes[index].gen;
+            document.getElementById('current-shape').innerText = `Shape: ${shapes[index].name}`;
+            
+            const colorAttribute = geometry.attributes.color;
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const data = generator(i);
+                setTarget(i, data.x, data.y, data.z);
+                
+                // We don't lerp colors instantly, we set them to target and let visuals update
+                // For a smoother effect, we could lerp colors in animate loop, but instant switch is okay for colors
+                colorAttribute.setXYZ(i, data.r, data.g, data.b);
+            }
+            colorAttribute.needsUpdate = true;
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const positions = geometry.attributes.position.array;
+            const now = Date.now() * 0.001;
+
+            // Interaction Modifiers
+            let expansionFactor = 0;
+            if (handPresent) {
+                if (handState === 'closed') expansionFactor = -0.5; // Shrink
+                if (handState === 'open') expansionFactor = 2.0;    // Expand
+            }
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const ix = i * 3;
+                const iy = i * 3 + 1;
+                const iz = i * 3 + 2;
+
+                // 1. Get Base Target
+                let tx = targetPositions[ix];
+                let ty = targetPositions[iy];
+                let tz = targetPositions[iz];
+
+                // 2. Apply Hand Interaction (Noise/Expansion)
+                if (handPresent) {
+                    // Calculate distance to hand center (mapped to world space roughly)
+                    // We map handCenter (-1 to 1) to World Space (-10 to 10)
+                    const hx = -handCenter.x * 15; // Mirror x
+                    const hy = -handCenter.y * 15;
+                    
+                    const dist = Math.sqrt((positions[ix]-hx)**2 + (positions[iy]-hy)**2);
+                    
+                    if (handState === 'open' && dist < 8) {
+                        // Explosion effect around hand
+                        tx += (Math.random()-0.5) * 5;
+                        ty += (Math.random()-0.5) * 5;
+                        tz += (Math.random()-0.5) * 5;
+                    } else if (handState === 'closed') {
+                        // Collapse towards center
+                        tx *= 0.2; 
+                        ty *= 0.2;
+                        tz *= 0.2;
+                    }
+                }
+
+                // 3. Lerp Position (Morphing)
+                // ease out logic
+                positions[ix] += (tx - positions[ix]) * MORPH_SPEED;
+                positions[iy] += (ty - positions[iy]) * MORPH_SPEED;
+                positions[iz] += (tz - positions[iz]) * MORPH_SPEED;
+
+                // 4. Subtle idle animation
+                if (!handPresent) {
+                    positions[ix] += Math.sin(now + positions[iy]) * 0.02;
+                }
+            }
+
+            // Rotate entire system based on hand x position if present
+            if (handPresent) {
+                particles.rotation.y += (handCenter.x * 0.05);
+                particles.rotation.x += (handCenter.y * 0.05);
+            } else {
+                particles.rotation.y += 0.002;
+            }
+
+            geometry.attributes.position.needsUpdate = true;
+            renderer.render(scene, camera);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // --- COMPUTER VISION (MediaPipe) ---
+
+        function initMediaPipe() {
+            const videoElement = document.getElementById('input-video');
+            
+            const hands = new Hands({locateFile: (file) => {
+                return `https://cdn.skypack.dev/@mediapipe/hands/${file}`;
+            }});
+
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.7,
+                minTrackingConfidence: 0.7
+            });
+
+            hands.onResults(onHandsResults);
+
+            const camera = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 320,
+                height: 240
+            });
+            camera.start();
+        }
+
+        function onHandsResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                handPresent = true;
+                const landmarks = results.multiHandLandmarks[0];
+                
+                // Calculate Center (Palm base roughly)
+                // Landmark 0 is wrist, 9 is middle finger mcp
+                const wrist = landmarks[0];
+                const middle = landmarks[9];
+                
+                // Map 0..1 to -1..1 centered
+                handCenter.set(
+                    (wrist.x + middle.x) / 2 - 0.5,
+                    (wrist.y + middle.y) / 2 - 0.5,
+                    0
+                );
+
+                // Detect Gestures
+                detectGesture(landmarks);
+
+            } else {
+                handPresent = false;
+            }
+        }
+
+        function detectGesture(landmarks) {
+            // Simple finger state detection
+            // Tips: 8 (Index), 12 (Middle), 16 (Ring), 20 (Pinky)
+            // Bases: 5, 9, 13, 17
+            
+            const indexUp = landmarks[8].y < landmarks[6].y;
+            const middleUp = landmarks[12].y < landmarks[10].y;
+            const ringUp = landmarks[16].y < landmarks[14].y;
+            const pinkyUp = landmarks[20].y < landmarks[18].y;
+            
+            // Check for Closed Fist (All fingers down)
+            if (!indexUp && !middleUp && !ringUp && !pinkyUp) {
+                handState = 'closed';
+            } 
+            // Check for Peace Sign / Two fingers (Switch Shape)
+            else if (indexUp && middleUp && !ringUp && !pinkyUp) {
+                handState = 'pointing';
+                const now = Date.now();
+                // Debounce switching (wait 1 second between switches)
+                if (now - lastGestureTime > 1000) {
+                    let next = currentShapeIndex + 1;
+                    if (next >= shapes.length) next = 0;
+                    transitionToShape(next);
+                    lastGestureTime = now;
+                }
+            }
+            // Open Hand
+            else {
+                handState = 'open';
+            }
+        }
+    </script>
+</body>
+</html>
